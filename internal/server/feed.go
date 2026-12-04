@@ -31,10 +31,9 @@ type FeedEvent struct {
 // the store's ingest loop, so it never blocks: a slow consumer's events
 // are dropped and the subscriber is flagged to resync over /v1/watch.
 type Hub struct {
-	count atomic.Int64
-	mu    sync.Mutex
-	next  int64
-	subs  map[int64]*FeedSub
+	mu   sync.Mutex
+	next int64
+	subs map[int64]*FeedSub
 }
 
 // FeedSub is one subscription. Handlers read Chan and poll takeDropped.
@@ -55,7 +54,6 @@ func (h *Hub) Subscribe(apex string) (int64, *FeedSub) {
 	h.next++
 	sub := &FeedSub{apex: apex, ch: make(chan FeedEvent, 256)}
 	h.subs[id] = sub
-	h.count.Add(1)
 	return id, sub
 }
 
@@ -65,7 +63,6 @@ func (h *Hub) Unsubscribe(id int64) {
 	if sub, ok := h.subs[id]; ok {
 		close(sub.ch)
 		delete(h.subs, id)
-		h.count.Add(-1)
 	}
 }
 
@@ -76,7 +73,6 @@ func (h *Hub) Close() {
 	for id, sub := range h.subs {
 		close(sub.ch)
 		delete(h.subs, id)
-		h.count.Add(-1)
 	}
 }
 
@@ -84,9 +80,6 @@ func (h *Hub) Close() {
 // Safe to call from the ingest loop: it never blocks, and a full
 // subscriber just gets flagged to resync over /v1/watch.
 func (h *Hub) Broadcast(e FeedEvent) {
-	if h.count.Load() == 0 {
-		return
-	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, sub := range h.subs {

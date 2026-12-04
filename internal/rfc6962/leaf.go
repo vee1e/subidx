@@ -1,6 +1,7 @@
 package rfc6962
 
 import (
+	"encoding/asn1"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -124,17 +125,18 @@ func readUint24Labeled(b []byte) ([]byte, []byte, error) {
 // whose certificate is structurally broken now yield no names instead of an
 // error; the tailer skips both cases the same way.
 func namesFromCert(der []byte) ([]string, []int64, error) {
-	outer, _, ok := readTLV(der)
-	if !ok {
-		return nil, nil, fmt.Errorf("truncated certificate")
+	var outer asn1.RawValue
+	if _, err := asn1.Unmarshal(der, &outer); err != nil {
+		return nil, nil, err
 	}
-	if outer.tag != 0x30 {
+	if outer.Tag != asn1.TagSequence || !outer.IsCompound {
 		return nil, nil, fmt.Errorf("certificate is not a sequence")
 	}
-	tbs, _, ok := readTLV(outer.body)
-	if !ok {
+	children, ok := iterDER(outer.Bytes)
+	if !ok || len(children) == 0 {
 		return nil, nil, fmt.Errorf("truncated certificate")
 	}
+	tbs := children[0]
 	if tbs.tag != 0x30 {
 		return nil, nil, fmt.Errorf("certificate does not start with a tbsCertificate sequence")
 	}
@@ -146,32 +148,8 @@ func namesFromCert(der []byte) ([]string, []int64, error) {
 }
 
 func dedupeLower(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(in))
-	if len(in) <= 8 {
-		for _, s := range in {
-			s = lowerASCII(s)
-			s = trimTrailingDot(s)
-			s = strings.TrimPrefix(s, "*.")
-			if s == "" || hasControlByte(s) {
-				continue
-			}
-			dup := false
-			for _, prev := range out {
-				if prev == s {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
 	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
 	for _, s := range in {
 		s = lowerASCII(s)
 		s = trimTrailingDot(s)

@@ -4,9 +4,7 @@
 package store
 
 import (
-	"bytes"
 	"container/heap"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"log"
@@ -14,9 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cespare/xxhash/v2"
 	"github.com/cockroachdb/pebble/v2"
-	"github.com/cockroachdb/pebble/v2/bloom"
 )
 
 type Record struct {
@@ -47,126 +43,6 @@ const (
 
 var errStoreClosed = fmt.Errorf("store closed")
 
-
-// seenEntry stores a 128-bit fingerprint of (apex + 0x00 + sub) plus the
-// earliest FirstSeen timestamp already committed in Pebble. Value struct with
-// zero Go pointers so the garbage collector skips the entire backing slice.
-type seenEntry struct {
-	h1        uint64
-	h2        uint64
-	firstSeen int64
-}
-
-type seenTable struct {
-	slots []seenEntry
-	mask  uint64
-}
-
-func newSeenTable(size int) seenTable {
-	if size < 1024 {
-		size = 1024
-	}
-	// Round down to a power of two (minimum 2 for 2-way buckets).
-	n := 1
-	for n<<1 <= size {
-		n <<= 1
-	}
-	return seenTable{
-		slots: make([]seenEntry, n),
-		mask:  uint64(n - 2), // even bucket index; pair is idx and idx|1
-	}
-}
-
-func (t *seenTable) reset() {
-	clear(t.slots)
-}
-
-func keyHash128(apex, sub string) (uint64, uint64) {
-	// h1: xxhash64 of apex + 0x00 + sub (stack buffer avoids heap alloc).
-	var stack [256]byte
-	n := len(apex) + 1 + len(sub)
-	var h1 uint64
-	if n <= len(stack) {
-		copy(stack[:], apex)
-		stack[len(apex)] = 0
-		copy(stack[len(apex)+1:], sub)
-		h1 = xxhash.Sum64(stack[:n])
-	} else {
-		d := xxhash.New()
-		d.WriteString(apex)
-		d.Write([]byte{0})
-		d.WriteString(sub)
-		h1 = d.Sum64()
-	}
-	// h2: independent 64-bit FNV-1a over reversed order (sub + 0x01 + apex)
-	// followed by SplitMix64 finalizer for full avalanche.
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h2 := uint64(offset64)
-	for i := 0; i < len(sub); i++ {
-		h2 ^= uint64(sub[i])
-		h2 *= prime64
-	}
-	h2 ^= 1
-	h2 *= prime64
-	for i := 0; i < len(apex); i++ {
-		h2 ^= uint64(apex[i])
-		h2 *= prime64
-	}
-	h2 ^= h2 >> 30
-	h2 *= 0xbf58476d1ce4e5b9
-	h2 ^= h2 >> 27
-	h2 *= 0x94d049bb133111eb
-	h2 ^= h2 >> 31
-	return h1, h2
-}
-
-// lookup returns (firstSeen, true) if (h1, h2) is present in the 2-way bucket.
-func (t *seenTable) lookup(h1, h2 uint64) (int64, bool) {
-	if len(t.slots) == 0 {
-		return 0, false
-	}
-	idx := h1 & t.mask
-	s0 := &t.slots[idx]
-	if s0.firstSeen != 0 && s0.h1 == h1 && s0.h2 == h2 {
-		return s0.firstSeen, true
-	}
-	s1 := &t.slots[idx|1]
-	if s1.firstSeen != 0 && s1.h1 == h1 && s1.h2 == h2 {
-		return s1.firstSeen, true
-	}
-	return 0, false
-}
-
-// put inserts or updates (h1, h2, firstSeen) in its 2-way bucket.
-func (t *seenTable) put(h1, h2 uint64, firstSeen int64) {
-	if len(t.slots) == 0 || firstSeen <= 0 {
-		return
-	}
-	idx := h1 & t.mask
-	s0 := &t.slots[idx]
-	if s0.firstSeen == 0 || (s0.h1 == h1 && s0.h2 == h2) {
-		s0.h1 = h1
-		s0.h2 = h2
-		s0.firstSeen = firstSeen
-		return
-	}
-	s1 := &t.slots[idx|1]
-	if s1.firstSeen == 0 || (s1.h1 == h1 && s1.h2 == h2) {
-		s1.h1 = h1
-		s1.h2 = h2
-		s1.firstSeen = firstSeen
-		return
-	}
-	// Both ways occupied: rotate s0 -> s1 and place new entry in s0 (simple LRU).
-	*s1 = *s0
-	s0.h1 = h1
-	s0.h2 = h2
-	s0.firstSeen = firstSeen
-}
-
 type Store struct {
 	db      *pebble.DB
 	ch      chan ingestOp
@@ -178,53 +54,54 @@ type Store struct {
 	readers sync.WaitGroup
 
 	// OnNew, when set, is called from the ingest loop for every newly
-	// stored name, just before the surrounding batch commits.
+	// stored name, just before the surrounding batch commits. A crash
+	// between the call and the commit can lose that record, which is
+	// acceptable for ephemeral notification consumers (the live feed);
+	// it must not block or panic.
 	OnNew func(r Record)
 
-	flushInterval time.Duration
-	commitOpts    *pebble.WriteOptions
-
-	// pendingRecords tracks only keys modified in the current uncommitted
-	// batch (cleared on every flush). seen holds committed keys in a large
-	// zero-pointer 2-way hash table so Go GC never scans it.
 	pendingRecords map[string]*recState
-	seen           seenTable
 	pendingCounts  map[string]uint64
-	dirtyCounts    map[string]struct{}
 	pendingWM      map[string]int64
 	wmHigh         map[string]int64
 	pendingTotal   uint64
 	totalBase      uint64
-	totalDirty     bool
-	keyBuf         []byte
 
+	// Counters since process start: records that reached apply(), how many
+	// of them were new to the store, and how many were already stored. The
+	// gap between the first two is the duplicate rate, which says whether
+	// catch-up is downloading data the store already holds.
 	ingestCalls atomic.Uint64
 	ingestNew   atomic.Uint64
 	ingestDup   atomic.Uint64
 }
 
+// Pebble's own defaults (8 MB block cache, 4 MB memtables) assume a store
+// that fits in memory. subidx holds a multi-GB store behind per-name point
+// lookups, so both are raised here: a small cache turns every lookup into a
+// disk read plus a decompress, and small memtables flush constantly. The
+// cache is sized to keep every file's index and filter blocks resident
+// while leaving room under a 1 GB container limit (see -block-cache).
 const (
-	DefaultBlockCacheBytes int64         = 128 << 20
-	DefaultMemTableBytes   uint64        = 32 << 20
-	DefaultSeenCacheSlots  int           = 1 << 16
-	DefaultFlushInterval   time.Duration = 40 * time.Millisecond
+	DefaultBlockCacheBytes int64  = 128 << 20
+	DefaultMemTableBytes   uint64 = 32 << 20
 )
 
+// maxDedupCache bounds how many records the ingest loop keeps in memory
+// across flushes. Beyond it the maps are dropped and the next lookup for
+// those keys falls back to a database Get.
 const maxDedupCache = 1 << 17
 
-// Options tunes the embedded Pebble instance and ingest loop.
+// Options tunes the embedded Pebble instance.
 type Options struct {
-	BlockCacheBytes       int64
-	MemTableBytes         uint64
-	SeenCacheSlots        int
-	FlushInterval         time.Duration
-	NoSync                bool
-	CompactionConcurrency int
+	BlockCacheBytes int64
+	MemTableBytes   uint64
 }
 
 // Option mutates Options; pass to Open.
 type Option func(*Options)
 
+// WithBlockCache sets the block cache size in bytes. Values <= 0 are ignored.
 func WithBlockCache(bytes int64) Option {
 	return func(o *Options) {
 		if bytes > 0 {
@@ -233,6 +110,7 @@ func WithBlockCache(bytes int64) Option {
 	}
 }
 
+// WithMemTable sets the steady-state memtable size in bytes. Values <= 0 are ignored.
 func WithMemTable(bytes uint64) Option {
 	return func(o *Options) {
 		if bytes > 0 {
@@ -241,41 +119,8 @@ func WithMemTable(bytes uint64) Option {
 	}
 }
 
-func WithSeenCache(slots int) Option {
-	return func(o *Options) {
-		if slots > 0 {
-			o.SeenCacheSlots = slots
-		}
-	}
-}
-
-func WithFlushInterval(d time.Duration) Option {
-	return func(o *Options) {
-		if d > 0 {
-			o.FlushInterval = d
-		}
-	}
-}
-
-func WithNoSync(noSync bool) Option {
-	return func(o *Options) {
-		o.NoSync = noSync
-	}
-}
-
-func WithCompactionConcurrency(n int) Option {
-	return func(o *Options) {
-		if n > 0 {
-			o.CompactionConcurrency = n
-		}
-	}
-}
-
 type ingestOp struct {
-	hasRec  bool
-	rec     Record
-	batch   []Record
-	hasWM   bool
+	rec     *Record
 	logID   string
 	wm      int64
 	recount chan recountResult
@@ -287,55 +132,26 @@ type recountResult struct {
 }
 
 func Open(dir string, opts ...Option) (*Store, error) {
-	o := Options{
-		BlockCacheBytes: DefaultBlockCacheBytes,
-		MemTableBytes:   DefaultMemTableBytes,
-		SeenCacheSlots:  DefaultSeenCacheSlots,
-		FlushInterval:   DefaultFlushInterval,
-	}
+	o := Options{BlockCacheBytes: DefaultBlockCacheBytes, MemTableBytes: DefaultMemTableBytes}
 	for _, fn := range opts {
 		fn(&o)
 	}
-	// 8-bit Bloom filters (~2% FP rate) keep all 300M+ keys' filters under
-	// ~305 MiB so they stay 100% resident in a 512 MiB Pebble block cache.
-	var levels [7]pebble.LevelOptions
-	for i := range levels {
-		levels[i].FilterPolicy = bloom.FilterPolicy(8)
-		levels[i].FilterType = pebble.TableFilter
-	}
-	optsPebble := &pebble.Options{
+	db, err := pebble.Open(dir, &pebble.Options{
 		CacheSize:    o.BlockCacheBytes,
 		MemTableSize: o.MemTableBytes,
-		MaxOpenFiles: 2000,
-		Levels:       levels,
-	}
-	if o.CompactionConcurrency > 1 {
-		n := o.CompactionConcurrency
-		optsPebble.CompactionConcurrencyRange = func() (int, int) { return 1, n }
-	}
-	optsPebble.Experimental.ReadSamplingMultiplier = -1
-	db, err := pebble.Open(dir, optsPebble)
+	})
 	if err != nil {
 		return nil, err
-	}
-	commitOpts := pebble.Sync
-	if o.NoSync {
-		commitOpts = pebble.NoSync
 	}
 	s := &Store{
 		db:             db,
 		ch:             make(chan ingestOp, 4096),
 		quit:           make(chan struct{}),
 		done:           make(chan struct{}),
-		flushInterval:  o.FlushInterval,
-		commitOpts:     commitOpts,
-		pendingRecords: make(map[string]*recState, 2048),
-		seen:           newSeenTable(o.SeenCacheSlots),
+		pendingRecords: make(map[string]*recState),
 		pendingCounts:  make(map[string]uint64),
-		dirtyCounts:    make(map[string]struct{}),
 		pendingWM:      make(map[string]int64),
 		wmHigh:         make(map[string]int64),
-		keyBuf:         make([]byte, 0, 256),
 	}
 	if v, err := s.getMeta("seq"); err == nil {
 		s.seq = v
@@ -352,121 +168,83 @@ func (s *Store) ingestLoop() {
 	batch := s.db.NewBatch()
 	pending := 0
 	defer batch.Close()
-	flushWith := func(wopts *pebble.WriteOptions) error {
-		if batch.Count() == 0 && len(s.pendingWM) == 0 && len(s.dirtyCounts) == 0 && !s.totalDirty {
+	flush := func() error {
+		if batch.Count() == 0 && len(s.pendingWM) == 0 {
 			return nil
 		}
-		var numBuf [8]byte
-		for apex := range s.dirtyCounts {
-			binary.BigEndian.PutUint64(numBuf[:], s.pendingCounts[apex])
-			if err := batch.Set(countKey(apex), numBuf[:], nil); err != nil {
-				return err
-			}
-		}
-		if s.totalDirty {
-			binary.BigEndian.PutUint64(numBuf[:], s.totalBase+s.pendingTotal)
-			if err := batch.Set(totalKey(), numBuf[:], nil); err != nil {
-				return err
-			}
-		}
-		binary.BigEndian.PutUint64(numBuf[:], s.seq)
-		if err := batch.Set(metaKey("seq"), numBuf[:], nil); err != nil {
+		var seqBuf [8]byte
+		binary.BigEndian.PutUint64(seqBuf[:], s.seq)
+		if err := batch.Set(metaKey("seq"), seqBuf[:], nil); err != nil {
 			return err
 		}
+		var wmBuf [8]byte
 		for id, n := range s.pendingWM {
-			binary.BigEndian.PutUint64(numBuf[:], uint64(n))
-			if err := batch.Set(metaKey("wm/"+id), numBuf[:], nil); err != nil {
+			binary.BigEndian.PutUint64(wmBuf[:], uint64(n))
+			if err := batch.Set(metaKey("wm/"+id), wmBuf[:], nil); err != nil {
 				return err
 			}
 		}
-		if err := batch.Commit(wopts); err != nil {
+		if err := batch.Commit(pebble.Sync); err != nil {
 			return err
 		}
-		clear(s.pendingRecords)
-		if len(s.pendingCounts) > maxDedupCache {
+		// pendingRecords and pendingCounts are deliberately kept: the batch
+		// just committed writes exactly what they hold, so they still match
+		// the database and go on skipping the per-record Get. Dropping them
+		// here (the old behaviour) cost one full lookup per name on every
+		// name, on a store far larger than the block cache. Past
+		// maxDedupCache they are dropped so memory stays bounded.
+		if len(s.pendingRecords) > maxDedupCache || len(s.pendingCounts) > maxDedupCache {
+			s.pendingRecords = make(map[string]*recState)
 			s.pendingCounts = make(map[string]uint64)
 		}
-		clear(s.dirtyCounts)
-		clear(s.pendingWM)
+		s.pendingWM = make(map[string]int64)
+		// The committed batch wrote total = totalBase + pendingTotal, so the
+		// new base is that sum. Without this the total restarts from the
+		// base loaded at Open and never grows past one flush window.
 		s.totalBase += s.pendingTotal
 		s.pendingTotal = 0
-		s.totalDirty = false
 		pending = 0
 		batch.Reset()
 		return nil
 	}
-	flush := func() error { return flushWith(s.commitOpts) }
-	applyOne := func(r Record) {
-		if err := s.apply(batch, r); err != nil {
-			log.Printf("store apply %s/%s: %v", r.Apex, r.Sub, err)
+	handle := func(op ingestOp) {
+		if op.rec == nil && op.recount == nil {
+			if cur, ok := s.wmHigh[op.logID]; !ok || op.wm > cur {
+				s.wmHigh[op.logID] = op.wm
+				s.pendingWM[op.logID] = op.wm
+			}
+			return
+		}
+		if op.recount != nil {
+			total, err := s.recountInLoop(flush, batch)
+			op.recount <- recountResult{total: total, err: err}
+			return
+		}
+		if err := s.apply(batch, *op.rec); err != nil {
+			log.Printf("store apply %s/%s: %v", op.rec.Apex, op.rec.Sub, err)
 			return
 		}
 		s.seq++
 		pending++
-		if pending >= 4096 {
+		if pending >= 512 {
 			if err := flush(); err != nil {
 				log.Printf("store flush: %v", err)
 			}
 			pending = 0
 		}
 	}
-	handle := func(op ingestOp) {
-		if op.recount != nil {
-			total, err := s.recountInLoop(flush, batch)
-			op.recount <- recountResult{total: total, err: err}
-			return
-		}
-		if len(op.batch) > 0 {
-			for i := range op.batch {
-				applyOne(op.batch[i])
-			}
-		}
-		if op.hasRec {
-			applyOne(op.rec)
-		}
-		if op.hasWM {
-			if cur, ok := s.wmHigh[op.logID]; !ok || op.wm > cur {
-				s.wmHigh[op.logID] = op.wm
-				s.pendingWM[op.logID] = op.wm
-			}
-		}
-	}
-	flushDelay := s.flushInterval
-	if flushDelay <= 0 {
-		flushDelay = DefaultFlushInterval
-	}
-	timer := time.NewTimer(flushDelay)
-	if !timer.Stop() {
-		<-timer.C
-	}
-	defer timer.Stop()
-	var timerCh <-chan time.Time
-	armTimer := func() {
-		if timerCh == nil && (pending > 0 || len(s.pendingWM) > 0) {
-			timer.Reset(flushDelay)
-			timerCh = timer.C
-		}
-	}
-	disarmTimer := func() {
-		if timerCh != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timerCh = nil
-		}
-	}
 	for {
 		select {
 		case <-s.quit:
+			// Drain whatever is already queued so a shutdown loses no
+			// accepted writes, then flush and stop. The channel is never
+			// closed; late senders are turned away by the closed flag.
 			for {
 				select {
 				case op := <-s.ch:
 					handle(op)
 				default:
-					if err := flushWith(pebble.Sync); err != nil {
+					if err := flush(); err != nil {
 						log.Printf("store final flush: %v", err)
 					}
 					return
@@ -474,13 +252,7 @@ func (s *Store) ingestLoop() {
 			}
 		case op := <-s.ch:
 			handle(op)
-			if pending == 0 && len(s.pendingWM) == 0 {
-				disarmTimer()
-			} else {
-				armTimer()
-			}
-		case <-timerCh:
-			timerCh = nil
+		case <-time.After(20 * time.Millisecond):
 			if pending > 0 || len(s.pendingWM) > 0 {
 				if err := flush(); err != nil {
 					log.Printf("store flush: %v", err)
@@ -499,25 +271,9 @@ type recState struct {
 
 func (s *Store) apply(batch *pebble.Batch, r Record) error {
 	s.ingestCalls.Add(1)
-
-	// Fast path 1: check zero-GC 128-bit committed seen table before touching
-	// Go maps or Pebble. Only skips when the incoming timestamp is >= the
-	// known earliest FirstSeen (the common live-tailing duplicate case).
-	h1, h2 := keyHash128(r.Apex, r.Sub)
-	if fs, ok := s.seen.lookup(h1, h2); ok && fs <= r.FirstSeen {
-		s.ingestDup.Add(1)
-		return nil
-	}
-
-	// Build key into reusable buffer (zero heap alloc for db.Get).
-	s.keyBuf = append(s.keyBuf[:0], r.Apex...)
-	s.keyBuf = append(s.keyBuf, 0x00)
-	s.keyBuf = append(s.keyBuf, r.Sub...)
-	rkBytes := s.keyBuf
-
-	// Check uncommitted batch map (Go compiler optimizes map[string(bytes)] lookup
-	// without allocating a string!).
-	st, known := s.pendingRecords[string(rkBytes)]
+	rkBytes := recordKey(r.Apex, r.Sub)
+	rk := string(rkBytes)
+	st, known := s.pendingRecords[rk]
 	if !known {
 		existing, closer, err := s.db.Get(rkBytes)
 		if err != nil && err != pebble.ErrNotFound {
@@ -542,30 +298,37 @@ func (s *Store) apply(batch *pebble.Batch, r Record) error {
 	if st == nil {
 		s.ingestNew.Add(1)
 		ns := &recState{firstSeen: r.FirstSeen, source: r.Source, seq: s.seq + 1}
-		rk := string(rkBytes)
 		s.pendingRecords[rk] = ns
-		s.seen.put(h1, h2, r.FirstSeen)
 		if err := batch.Set(rkBytes, encodeValue(ns.firstSeen, ns.source, ns.seq), nil); err != nil {
 			return err
 		}
 		cn := s.pendingCount(r.Apex)
+		var cntBuf [8]byte
+		binary.BigEndian.PutUint64(cntBuf[:], cn+1)
 		s.pendingCounts[r.Apex] = cn + 1
-		s.dirtyCounts[r.Apex] = struct{}{}
+		if err := batch.Set(countKey(r.Apex), cntBuf[:], nil); err != nil {
+			return err
+		}
 		s.pendingTotal++
-		s.totalDirty = true
+		var totBuf [8]byte
+		binary.BigEndian.PutUint64(totBuf[:], s.totalBase+s.pendingTotal)
+		if err := batch.Set(totalKey(), totBuf[:], nil); err != nil {
+			return err
+		}
 		if s.OnNew != nil {
 			s.OnNew(Record{Apex: r.Apex, Sub: r.Sub, FirstSeen: ns.firstSeen, Source: ns.source, Seq: ns.seq})
 		}
 		return nil
 	}
 	s.ingestDup.Add(1)
+	s.pendingRecords[rk] = st
 	if st.firstSeen <= r.FirstSeen {
-		s.seen.put(h1, h2, st.firstSeen)
 		return nil
 	}
+	// Keep the cached state in step with what is written below; the cache
+	// now outlives the flush, so a stale firstSeen here would let a later
+	// record push the stored earliest date forwards.
 	st.firstSeen = r.FirstSeen
-	s.pendingRecords[string(rkBytes)] = st
-	s.seen.put(h1, h2, r.FirstSeen)
 	val := encodeValue(r.FirstSeen, st.source, st.seq)
 	return batch.Set(rkBytes, val, nil)
 }
@@ -596,21 +359,14 @@ func (s *Store) pendingCount(apex string) uint64 {
 }
 
 func (s *Store) Ingest(r Record) error {
-	return s.sendOp(ingestOp{hasRec: true, rec: r})
-}
-
-// IngestBatch submits a slice of records and an optional watermark update in a
-// single channel operation, amortizing mutex and scheduling overhead across
-// the entire window while preserving atomic batch persistence.
-func (s *Store) IngestBatch(recs []Record, logID string, wm int64) error {
-	return s.sendOp(ingestOp{batch: recs, hasWM: logID != "", logID: logID, wm: wm})
+	return s.sendOp(ingestOp{rec: &r})
 }
 
 // AdvanceWatermark records a new high-water mark for a log. It is persisted in
 // the same atomic batch as the records ingested before it, so a crash can
 // never persist the marker without the data it covers (or vice versa).
 func (s *Store) AdvanceWatermark(logID string, n int64) error {
-	return s.sendOp(ingestOp{hasWM: true, logID: logID, wm: n})
+	return s.sendOp(ingestOp{logID: logID, wm: n})
 }
 
 func (s *Store) beginRead() error {
@@ -937,10 +693,7 @@ func (s *Store) recountInLoop(flush func() error, batch *pebble.Batch) (uint64, 
 	// Unlike flush, a recount replaces every counter wholesale, so both
 	// caches are invalid afterwards and must go.
 	s.pendingCounts = make(map[string]uint64)
-	s.dirtyCounts = make(map[string]struct{})
-	s.pendingRecords = make(map[string]*recState, 2048)
-	s.seen.reset()
-	s.totalDirty = false
+	s.pendingRecords = make(map[string]*recState)
 	batch.Reset()
 	return total, nil
 }
@@ -1016,165 +769,4 @@ func encodeValue(firstSeen int64, source byte, seq uint64) []byte {
 	v[8] = source
 	binary.BigEndian.PutUint64(v[9:17], seq)
 	return v
-}
-
-// CompactRange rewrites SSTables covering [start, end] using the current
-// level options (e.g. to backfill Bloom filters on legacy SSTables). Safe to
-// call concurrently while serving reads and writes.
-func (s *Store) CompactRange(ctx context.Context, start, end []byte, parallelize bool) error {
-	if err := s.beginRead(); err != nil {
-		return err
-	}
-	defer s.endRead()
-	return s.db.Compact(ctx, start, end, parallelize)
-}
-
-
-// BloomStats summarizes SSTable Bloom filter coverage across all LSM levels.
-type BloomStats struct {
-	TotalTables int
-	WithBloom   int
-	FilterBytes uint64
-}
-
-// BloomCoverage inspects SSTable properties across all levels.
-func (s *Store) BloomCoverage() (BloomStats, error) {
-	if err := s.beginRead(); err != nil {
-		return BloomStats{}, err
-	}
-	defer s.endRead()
-	return s.bloomCoverageLocked()
-}
-
-func (s *Store) bloomCoverageLocked() (BloomStats, error) {
-	levels, err := s.db.SSTables(pebble.WithProperties())
-	if err != nil {
-		return BloomStats{}, err
-	}
-	var st BloomStats
-	for _, lvl := range levels {
-		for _, t := range lvl {
-			st.TotalTables++
-			if t.Properties != nil && t.Properties.FilterSize > 0 {
-				st.WithBloom++
-				st.FilterBytes += t.Properties.FilterSize
-			}
-		}
-	}
-	return st, nil
-}
-
-// BackfillBloom rewrites every SSTable missing a Bloom filter (including
-// bottommost L6 SSTables, which plain db.Compact skips when no upper-level
-// table overlaps them). Safe to run online while serving requests; resumable
-// across restarts because tables with FilterSize > 0 are skipped.
-func (s *Store) BackfillBloom(ctx context.Context, onProgress func(done, total int, elapsed time.Duration)) (BloomStats, error) {
-	if err := s.beginRead(); err != nil {
-		return BloomStats{}, err
-	}
-	defer s.endRead()
-
-	levels, err := s.db.SSTables(pebble.WithProperties())
-	if err != nil {
-		return BloomStats{}, err
-	}
-
-	// 1. Flush/compact any legacy L0..L5 SSTables down to L6 first.
-	var upperLo, upperHi []byte
-	for l := 0; l < len(levels)-1; l++ {
-		for _, t := range levels[l] {
-			if t.Properties != nil && t.Properties.FilterSize > 0 {
-				continue
-			}
-			if upperLo == nil || bytes.Compare(t.Smallest.UserKey, upperLo) < 0 {
-				upperLo = bytes.Clone(t.Smallest.UserKey)
-			}
-			if upperHi == nil || bytes.Compare(t.Largest.UserKey, upperHi) > 0 {
-				upperHi = bytes.Clone(t.Largest.UserKey)
-			}
-		}
-	}
-	if upperLo != nil && bytes.Compare(upperLo, upperHi) < 0 {
-		if err := s.db.Compact(ctx, upperLo, upperHi, true); err != nil {
-			return BloomStats{}, err
-		}
-		levels, err = s.db.SSTables(pebble.WithProperties())
-		if err != nil {
-			return BloomStats{}, err
-		}
-	}
-
-	// 2. Collect all bottommost L6 SSTables that still lack a Bloom filter.
-	bottom := levels[len(levels)-1]
-	var legacy []pebble.SSTableInfo
-	for _, t := range bottom {
-		if t.Properties != nil && t.Properties.FilterSize > 0 {
-			continue
-		}
-		legacy = append(legacy, t)
-	}
-	if len(legacy) == 0 {
-		return s.bloomCoverageLocked()
-	}
-
-	// Process legacy L6 tables in contiguous batches. Each table gets one
-	// impossible tombstone key (Smallest + 0x00, 0x00 — never a valid subidx
-	// key since control bytes are rejected) strictly inside [Smallest, Largest].
-	// Compact pushes the tombstones into L6, forcing Pebble to rewrite every
-	// legacy L6 SSTable with an 8-bit Bloom filter and immediately eliding the
-	// tombstones at the bottommost level.
-	const batchSize = 24
-	for i := 0; i < len(legacy); i += batchSize {
-		if ctx.Err() != nil {
-			return BloomStats{}, ctx.Err()
-		}
-		end := i + batchSize
-		if end > len(legacy) {
-			end = len(legacy)
-		}
-		chunk := legacy[i:end]
-		b0 := time.Now()
-		batch := s.db.NewBatch()
-		wrote := 0
-		for _, t := range chunk {
-			probe := make([]byte, len(t.Smallest.UserKey)+2)
-			copy(probe, t.Smallest.UserKey)
-			if bytes.Compare(probe, t.Largest.UserKey) < 0 {
-				_ = batch.Delete(probe, nil)
-				wrote++
-			}
-		}
-		if wrote > 0 {
-			if err := batch.Commit(pebble.NoSync); err != nil {
-				batch.Close()
-				return BloomStats{}, err
-			}
-		}
-		batch.Close()
-		if wrote == 0 {
-			continue
-		}
-		lo := bytes.Clone(chunk[0].Smallest.UserKey)
-		hi := bytes.Clone(chunk[len(chunk)-1].Largest.UserKey)
-		if bytes.Compare(lo, hi) >= 0 {
-			hi = append(hi, 0x00)
-		}
-		if err := s.db.Compact(ctx, lo, hi, true); err != nil {
-			return BloomStats{}, err
-		}
-		if onProgress != nil {
-			onProgress(end, len(legacy), time.Since(b0))
-		}
-	}
-	return s.bloomCoverageLocked()
-}
-
-// PebbleMetrics returns a human-readable snapshot of Pebble's LSM levels and
-// cache/filter hit rates.
-func (s *Store) PebbleMetrics() string {
-	if err := s.beginRead(); err != nil {
-		return ""
-	}
-	defer s.endRead()
-	return s.db.Metrics().String()
 }

@@ -1,7 +1,7 @@
 package rfc6962
 
 import (
-	"bytes"
+	"encoding/asn1"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -12,6 +12,19 @@ type derTLV struct {
 	clazz int
 	body  []byte
 	full  []byte
+}
+
+func iterDER(b []byte) ([]derTLV, bool) {
+	var out []derTLV
+	for len(b) > 0 {
+		tlv, rest, ok := readTLV(b)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, tlv)
+		b = rest
+	}
+	return out, true
 }
 
 func readTLV(b []byte) (derTLV, []byte, bool) {
@@ -43,24 +56,22 @@ func readTLV(b []byte) (derTLV, []byte, bool) {
 	return derTLV{tag: tag, clazz: clazz, body: b[hdr : hdr+l], full: b[:hdr+l]}, b[hdr+l:], true
 }
 
-// Raw DER value bytes for OIDs 2.5.29.17 (SAN) and 1.3.6.1.4.1.11129.2.4.2 (SCT).
 var (
-	oidSubjectAltBytes = []byte{0x55, 0x1d, 0x11}
-	oidSCTListBytes    = []byte{0x2b, 0x06, 0x01, 0x04, 0x01, 0xd6, 0x79, 0x02, 0x04, 0x02}
+	oidSCTList    = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 11129, 2, 4, 2}
+	oidSubjectAlt = asn1.ObjectIdentifier{2, 5, 29, 17}
 )
 
 func namesFromTBS(tbs []byte) ([]string, []int64, error) {
-	outer, _, ok := readTLV(tbs)
-	if !ok || outer.tag != 0x30 {
-		return nil, nil, fmt.Errorf("invalid TBS sequence")
+	var outer asn1.RawValue
+	if _, err := asn1.Unmarshal(tbs, &outer); err != nil {
+		return nil, nil, err
+	}
+	children, ok := iterDER(outer.Bytes)
+	if !ok {
+		return nil, nil, fmt.Errorf("truncated DER")
 	}
 	var extRaw []byte
-	for rest := outer.body; len(rest) > 0; {
-		c, next, ok := readTLV(rest)
-		if !ok {
-			return nil, nil, fmt.Errorf("truncated DER")
-		}
-		rest = next
+	for _, c := range children {
 		if c.clazz == 2 && c.tag&0x1f == 3 && c.tag&0x20 != 0 {
 			extRaw = c.body
 			break
@@ -69,67 +80,47 @@ func namesFromTBS(tbs []byte) ([]string, []int64, error) {
 	if extRaw == nil {
 		return nil, nil, nil
 	}
-	extSeq, _, ok := readTLV(extRaw)
-	if !ok || extSeq.tag != 0x30 {
-		return nil, nil, fmt.Errorf("invalid extensions sequence")
+	var extSeq asn1.RawValue
+	if _, err := asn1.Unmarshal(extRaw, &extSeq); err != nil {
+		return nil, nil, err
+	}
+	exts, ok := iterDER(extSeq.Bytes)
+	if !ok {
+		return nil, nil, fmt.Errorf("truncated DER")
 	}
 	var names []string
 	var scts []int64
-	for rest := extSeq.body; len(rest) > 0; {
-		e, next, ok := readTLV(rest)
-		if !ok {
-			return nil, nil, fmt.Errorf("truncated DER")
-		}
-		rest = next
-		if e.tag != 0x30 {
+	for _, e := range exts {
+		fields, ok := iterDER(e.body)
+		if !ok || len(fields) < 2 {
 			continue
 		}
-		oidTLV, rem, ok := readTLV(e.body)
-		if !ok || oidTLV.tag != 0x06 {
+		var oid asn1.ObjectIdentifier
+		if _, err := asn1.Unmarshal(fields[0].full, &oid); err != nil {
 			continue
 		}
-		isSAN := bytes.Equal(oidTLV.body, oidSubjectAltBytes)
-		isSCT := !isSAN && bytes.Equal(oidTLV.body, oidSCTListBytes)
-		if !isSAN && !isSCT {
-			continue
-		}
-		// Extension is SEQUENCE { extnID OID, critical BOOLEAN OPTIONAL, extnValue OCTET STRING }.
-		var valTLV derTLV
-		found := false
-		for len(rem) > 0 {
-			f, nrem, ok := readTLV(rem)
-			if !ok {
-				found = false
-				break
-			}
-			valTLV = f
-			found = true
-			rem = nrem
-		}
-		if !found {
-			continue
-		}
-		if isSAN {
-			names = parseSAN(valTLV.body)
-		} else {
-			scts = parseSCTList(valTLV.body)
+		valField := fields[len(fields)-1]
+		switch {
+		case oid.Equal(oidSubjectAlt):
+			names = parseSAN(valField.body)
+		case oid.Equal(oidSCTList):
+			scts = parseSCTList(valField.body)
 		}
 	}
 	return names, scts, nil
 }
 
 func parseSAN(octets []byte) []string {
-	inner, _, ok := readTLV(octets)
-	if !ok || inner.tag != 0x30 {
+	var inner asn1.RawValue
+	if _, err := asn1.Unmarshal(octets, &inner); err != nil {
+		return nil
+	}
+	kids, ok := iterDER(inner.Bytes)
+	if !ok {
 		return nil
 	}
 	var out []string
-	for rest := inner.body; len(rest) > 0; {
-		k, next, ok := readTLV(rest)
-		if !ok {
-			return nil
-		}
-		rest = next
+	for _, k := range kids {
 		if k.clazz == 2 && k.tag&0x20 == 0 && k.tag&0x1f == 2 {
 			out = append(out, string(k.body))
 		}
@@ -139,12 +130,17 @@ func parseSAN(octets []byte) []string {
 
 func parseSCTList(octets []byte) []int64 {
 	// RFC 6962 §3.3: extnValue is an OCTET STRING wrapping the TLS
-	// SignedCertificateTimestampList.
-	inner, rest, ok := readTLV(octets)
-	if !ok || inner.tag != 0x04 || len(inner.body) < 2 || len(rest) > 0 {
+	// SignedCertificateTimestampList. Callers pass the extension's
+	// OCTET STRING contents, which still need that inner unwrap.
+	var inner []byte
+	rest, err := asn1.Unmarshal(octets, &inner)
+	if err != nil || len(inner) == 0 || len(rest) > 0 {
 		return nil
 	}
-	list := inner.body
+	list := inner
+	if len(list) < 2 {
+		return nil
+	}
 	total := int(binary.BigEndian.Uint16(list))
 	if len(list) < 2+total {
 		return nil
@@ -173,12 +169,7 @@ func parseSingleSCT(b []byte) int64 {
 }
 
 func lowerASCII(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			return strings.ToLower(s)
-		}
-	}
-	return s
+	return strings.ToLower(s)
 }
 
 func trimTrailingDot(s string) string {

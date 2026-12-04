@@ -10,8 +10,6 @@ import (
 	"log"
 	"math/big"
 	"math/rand"
-	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -171,12 +169,6 @@ func (t *Tailer) tailOne(ctx context.Context, lg loglist.Log, r *logRunner) {
 	drainTarget := r.drainTarget
 	r.mu.Unlock()
 	log.Printf("tail %s (%s %s): start watermark=%d drain=%d", client.ShortID(), state, lg.Description, wm, drainTarget)
-	if t.BatchDelay > 0 {
-		stagger := time.Duration(rand.Int63n(int64(t.BatchDelay)))
-		if !sleepCtx(ctx, stagger) {
-			return
-		}
-	}
 	for {
 		if ctx.Err() != nil {
 			return
@@ -309,10 +301,6 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 		if err := spotCheck(ctx, client, batch, root, treeSize, pos); err != nil {
 			return total, fmt.Errorf("inclusion spot-check: %w", err)
 		}
-		// Deduplicate within the window before calling publicsuffix and before
-		// sending to the store, keeping the earliest timestamp per canonical name.
-		batchIdx := make(map[string]int, len(batch)*2)
-		recs := make([]store.Record, 0, len(batch)*2)
 		skipped := int64(0)
 		for _, e := range batch {
 			leaf, err := rfc6962.DecodeLeafEntry(e)
@@ -335,18 +323,13 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 				if !ok {
 					continue
 				}
-				if idx, dup := batchIdx[c]; dup {
-					if fs < recs[idx].FirstSeen {
-						recs[idx].FirstSeen = fs
-					}
-					continue
-				}
 				a, ok := apex.ApexOf(c)
 				if !ok {
 					continue
 				}
-				batchIdx[c] = len(recs)
-				recs = append(recs, store.Record{Apex: a, Sub: c, FirstSeen: fs, Source: sourceCT})
+				if err := t.Store.Ingest(store.Record{Apex: a, Sub: c, FirstSeen: fs, Source: sourceCT}); err != nil {
+					return total, err
+				}
 			}
 		}
 		if skipped > 0 {
@@ -355,17 +338,13 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 		n := int64(limit)
 		total += n
 		pos += n
-		// Sort by (Apex, Sub) so consecutive Pebble db.Get() calls hit the
-		// same SSTable, filter block, index block, and data block.
-		slices.SortFunc(recs, func(a, b store.Record) int {
-			if c := strings.Compare(a.Apex, b.Apex); c != 0 {
-				return c
-			}
-			return strings.Compare(a.Sub, b.Sub)
-		})
-		// Submit the entire window's records and its watermark in one atomic
-		// store operation (1 mutex lock + 1 channel send per window).
-		if err := t.Store.IngestBatch(recs, logID, from+total); err != nil {
+		// Persist the watermark per window, not once at the end. The
+		// window's records and this watermark land in the same atomic
+		// batch, so nothing can be marked fetched without being stored;
+		// without this, a restart in the middle of a multi-hour catch-up
+		// resumes where the call started and re-downloads every window
+		// fetched since.
+		if err := t.Store.AdvanceWatermark(logID, from+total); err != nil {
 			return total, err
 		}
 		if pos < to && t.BatchDelay > 0 {

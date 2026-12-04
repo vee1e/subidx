@@ -57,12 +57,6 @@ func Canonical(host string) (string, bool) {
 	if s == "" || len(s) > 253 {
 		return "", false
 	}
-	// Fast path for already-canonical lowercase ASCII hostnames (the vast
-	// majority of CT SANs after dedupeLower): avoids UTS #46 IDNA tables and
-	// strings.Split heap allocations while keeping identical validation.
-	if fastASCIIHostname(s) {
-		return s, true
-	}
 	if ascii, err := ingestProfile.ToASCII(s); err == nil {
 		s = ascii
 	} else {
@@ -76,51 +70,12 @@ func Canonical(host string) (string, bool) {
 			}
 		}
 	}
-	if !validLabelLengths(s) {
-		return "", false
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return "", false
+		}
 	}
 	return s, true
-}
-
-func fastASCIIHostname(s string) bool {
-	labelStart := 0
-	for i := 0; i <= len(s); i++ {
-		if i == len(s) || s[i] == '.' {
-			l := i - labelStart
-			if l == 0 || l > 63 {
-				return false
-			}
-			// Let IDNA handle punycode labels (xn--...) and leading/trailing hyphens.
-			if s[labelStart] == '-' || s[i-1] == '-' {
-				return false
-			}
-			if l >= 4 && s[labelStart] == 'x' && s[labelStart+1] == 'n' && s[labelStart+2] == '-' && s[labelStart+3] == '-' {
-				return false
-			}
-			labelStart = i + 1
-			continue
-		}
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-func validLabelLengths(s string) bool {
-	labelStart := 0
-	for i := 0; i <= len(s); i++ {
-		if i == len(s) || s[i] == '.' {
-			l := i - labelStart
-			if l == 0 || l > 63 {
-				return false
-			}
-			labelStart = i + 1
-		}
-	}
-	return true
 }
 
 func ValidateApex(normalized string) (string, error) {
