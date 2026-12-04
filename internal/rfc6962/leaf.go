@@ -1,7 +1,6 @@
 package rfc6962
 
 import (
-	"encoding/asn1"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -125,18 +124,17 @@ func readUint24Labeled(b []byte) ([]byte, []byte, error) {
 // whose certificate is structurally broken now yield no names instead of an
 // error; the tailer skips both cases the same way.
 func namesFromCert(der []byte) ([]string, []int64, error) {
-	var outer asn1.RawValue
-	if _, err := asn1.Unmarshal(der, &outer); err != nil {
-		return nil, nil, err
-	}
-	if outer.Tag != asn1.TagSequence || !outer.IsCompound {
-		return nil, nil, fmt.Errorf("certificate is not a sequence")
-	}
-	children, ok := iterDER(outer.Bytes)
-	if !ok || len(children) == 0 {
+	outer, _, ok := readTLV(der)
+	if !ok {
 		return nil, nil, fmt.Errorf("truncated certificate")
 	}
-	tbs := children[0]
+	if outer.tag != 0x30 {
+		return nil, nil, fmt.Errorf("certificate is not a sequence")
+	}
+	tbs, _, ok := readTLV(outer.body)
+	if !ok {
+		return nil, nil, fmt.Errorf("truncated certificate")
+	}
 	if tbs.tag != 0x30 {
 		return nil, nil, fmt.Errorf("certificate does not start with a tbsCertificate sequence")
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/bloom"
 )
 
 type Record struct {
@@ -61,11 +62,14 @@ type Store struct {
 	OnNew func(r Record)
 
 	pendingRecords map[string]*recState
+	prevRecords    map[string]*recState
 	pendingCounts  map[string]uint64
+	dirtyCounts    map[string]struct{}
 	pendingWM      map[string]int64
 	wmHigh         map[string]int64
 	pendingTotal   uint64
 	totalBase      uint64
+	totalDirty     bool
 
 	// Counters since process start: records that reached apply(), how many
 	// of them were new to the store, and how many were already stored. The
@@ -136,9 +140,18 @@ func Open(dir string, opts ...Option) (*Store, error) {
 	for _, fn := range opts {
 		fn(&o)
 	}
+	// Enable 10-bit Bloom filters on every LSM level so point lookups in
+	// apply() skip SSTables that do not hold the key instead of reading
+	// and decompressing data blocks from disk.
+	var levels [7]pebble.LevelOptions
+	for i := range levels {
+		levels[i].FilterPolicy = bloom.FilterPolicy(10)
+		levels[i].FilterType = pebble.TableFilter
+	}
 	db, err := pebble.Open(dir, &pebble.Options{
 		CacheSize:    o.BlockCacheBytes,
 		MemTableSize: o.MemTableBytes,
+		Levels:       levels,
 	})
 	if err != nil {
 		return nil, err
@@ -149,7 +162,9 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		quit:           make(chan struct{}),
 		done:           make(chan struct{}),
 		pendingRecords: make(map[string]*recState),
+		prevRecords:    make(map[string]*recState),
 		pendingCounts:  make(map[string]uint64),
+		dirtyCounts:    make(map[string]struct{}),
 		pendingWM:      make(map[string]int64),
 		wmHigh:         make(map[string]int64),
 	}
@@ -169,40 +184,50 @@ func (s *Store) ingestLoop() {
 	pending := 0
 	defer batch.Close()
 	flush := func() error {
-		if batch.Count() == 0 && len(s.pendingWM) == 0 {
+		if batch.Count() == 0 && len(s.pendingWM) == 0 && len(s.dirtyCounts) == 0 && !s.totalDirty {
 			return nil
 		}
-		var seqBuf [8]byte
-		binary.BigEndian.PutUint64(seqBuf[:], s.seq)
-		if err := batch.Set(metaKey("seq"), seqBuf[:], nil); err != nil {
+		var numBuf [8]byte
+		for apex := range s.dirtyCounts {
+			binary.BigEndian.PutUint64(numBuf[:], s.pendingCounts[apex])
+			if err := batch.Set(countKey(apex), numBuf[:], nil); err != nil {
+				return err
+			}
+		}
+		if s.totalDirty {
+			binary.BigEndian.PutUint64(numBuf[:], s.totalBase+s.pendingTotal)
+			if err := batch.Set(totalKey(), numBuf[:], nil); err != nil {
+				return err
+			}
+		}
+		binary.BigEndian.PutUint64(numBuf[:], s.seq)
+		if err := batch.Set(metaKey("seq"), numBuf[:], nil); err != nil {
 			return err
 		}
-		var wmBuf [8]byte
 		for id, n := range s.pendingWM {
-			binary.BigEndian.PutUint64(wmBuf[:], uint64(n))
-			if err := batch.Set(metaKey("wm/"+id), wmBuf[:], nil); err != nil {
+			binary.BigEndian.PutUint64(numBuf[:], uint64(n))
+			if err := batch.Set(metaKey("wm/"+id), numBuf[:], nil); err != nil {
 				return err
 			}
 		}
 		if err := batch.Commit(pebble.Sync); err != nil {
 			return err
 		}
-		// pendingRecords and pendingCounts are deliberately kept: the batch
-		// just committed writes exactly what they hold, so they still match
-		// the database and go on skipping the per-record Get. Dropping them
-		// here (the old behaviour) cost one full lookup per name on every
-		// name, on a store far larger than the block cache. Past
-		// maxDedupCache they are dropped so memory stays bounded.
-		if len(s.pendingRecords) > maxDedupCache || len(s.pendingCounts) > maxDedupCache {
+		// Two-generation dedup cache: rotating at half capacity keeps the hot
+		// working set warm across generations instead of dropping the entire
+		// cache at once and causing a burst of cold db.Get() disk reads.
+		if len(s.pendingRecords) > maxDedupCache/2 {
+			s.prevRecords = s.pendingRecords
 			s.pendingRecords = make(map[string]*recState)
+		}
+		if len(s.pendingCounts) > maxDedupCache {
 			s.pendingCounts = make(map[string]uint64)
 		}
-		s.pendingWM = make(map[string]int64)
-		// The committed batch wrote total = totalBase + pendingTotal, so the
-		// new base is that sum. Without this the total restarts from the
-		// base loaded at Open and never grows past one flush window.
+		clear(s.dirtyCounts)
+		clear(s.pendingWM)
 		s.totalBase += s.pendingTotal
 		s.pendingTotal = 0
+		s.totalDirty = false
 		pending = 0
 		batch.Reset()
 		return nil
@@ -226,11 +251,35 @@ func (s *Store) ingestLoop() {
 		}
 		s.seq++
 		pending++
-		if pending >= 512 {
+		if pending >= 2048 {
 			if err := flush(); err != nil {
 				log.Printf("store flush: %v", err)
 			}
 			pending = 0
+		}
+	}
+	const flushDelay = 40 * time.Millisecond
+	timer := time.NewTimer(flushDelay)
+	if !timer.Stop() {
+		<-timer.C
+	}
+	defer timer.Stop()
+	var timerCh <-chan time.Time
+	armTimer := func() {
+		if timerCh == nil && (pending > 0 || len(s.pendingWM) > 0) {
+			timer.Reset(flushDelay)
+			timerCh = timer.C
+		}
+	}
+	disarmTimer := func() {
+		if timerCh != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerCh = nil
 		}
 	}
 	for {
@@ -252,7 +301,13 @@ func (s *Store) ingestLoop() {
 			}
 		case op := <-s.ch:
 			handle(op)
-		case <-time.After(20 * time.Millisecond):
+			if pending == 0 && len(s.pendingWM) == 0 {
+				disarmTimer()
+			} else {
+				armTimer()
+			}
+		case <-timerCh:
+			timerCh = nil
 			if pending > 0 || len(s.pendingWM) > 0 {
 				if err := flush(); err != nil {
 					log.Printf("store flush: %v", err)
@@ -274,6 +329,13 @@ func (s *Store) apply(batch *pebble.Batch, r Record) error {
 	rkBytes := recordKey(r.Apex, r.Sub)
 	rk := string(rkBytes)
 	st, known := s.pendingRecords[rk]
+	if !known {
+		if prev, ok := s.prevRecords[rk]; ok {
+			st = prev
+			s.pendingRecords[rk] = prev
+			known = true
+		}
+	}
 	if !known {
 		existing, closer, err := s.db.Get(rkBytes)
 		if err != nil && err != pebble.ErrNotFound {
@@ -303,18 +365,10 @@ func (s *Store) apply(batch *pebble.Batch, r Record) error {
 			return err
 		}
 		cn := s.pendingCount(r.Apex)
-		var cntBuf [8]byte
-		binary.BigEndian.PutUint64(cntBuf[:], cn+1)
 		s.pendingCounts[r.Apex] = cn + 1
-		if err := batch.Set(countKey(r.Apex), cntBuf[:], nil); err != nil {
-			return err
-		}
+		s.dirtyCounts[r.Apex] = struct{}{}
 		s.pendingTotal++
-		var totBuf [8]byte
-		binary.BigEndian.PutUint64(totBuf[:], s.totalBase+s.pendingTotal)
-		if err := batch.Set(totalKey(), totBuf[:], nil); err != nil {
-			return err
-		}
+		s.totalDirty = true
 		if s.OnNew != nil {
 			s.OnNew(Record{Apex: r.Apex, Sub: r.Sub, FirstSeen: ns.firstSeen, Source: ns.source, Seq: ns.seq})
 		}
@@ -693,7 +747,10 @@ func (s *Store) recountInLoop(flush func() error, batch *pebble.Batch) (uint64, 
 	// Unlike flush, a recount replaces every counter wholesale, so both
 	// caches are invalid afterwards and must go.
 	s.pendingCounts = make(map[string]uint64)
+	s.dirtyCounts = make(map[string]struct{})
 	s.pendingRecords = make(map[string]*recState)
+	s.prevRecords = make(map[string]*recState)
+	s.totalDirty = false
 	batch.Reset()
 	return total, nil
 }
