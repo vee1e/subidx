@@ -30,8 +30,24 @@ type STH struct {
 	TreeHeadSignature []byte `json:"tree_head_signature"`
 }
 
-type getEntriesResp struct {
-	Entries []LeafEntry `json:"entries"`
+// leafEntryWire decodes only leaf_input from get-entries responses.
+// extra_data carries the full intermediate certificate chain (often 3-5x
+// larger than leaf_input) and is never read by subidx.
+type leafEntryWire struct {
+	LeafInput []byte `json:"leaf_input"`
+}
+
+type getEntriesWireResp struct {
+	Entries []leafEntryWire `json:"entries"`
+}
+
+var sharedTransport = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	MaxIdleConns:          64,
+	MaxIdleConnsPerHost:   4,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ExpectContinueTimeout: 1 * time.Second,
 }
 
 type Client struct {
@@ -62,7 +78,8 @@ func NewClient(baseURL, keyB64 string) (*Client, error) {
 	c := &Client{
 		BaseURL: baseURL,
 		HTTP: &http.Client{
-			Timeout: 30 * time.Second,
+			Transport: sharedTransport,
+			Timeout:   30 * time.Second,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -110,12 +127,16 @@ func (c *Client) STH(ctx context.Context) (*STH, error) {
 }
 
 func (c *Client) Entries(ctx context.Context, start, end int64) ([]LeafEntry, error) {
-	var out getEntriesResp
+	var wire getEntriesWireResp
 	url := fmt.Sprintf("/ct/v1/get-entries?start=%d&end=%d", start, end)
-	if err := c.getJSON(ctx, url, &out); err != nil {
+	if err := c.getJSON(ctx, url, &wire); err != nil {
 		return nil, err
 	}
-	return out.Entries, nil
+	out := make([]LeafEntry, len(wire.Entries))
+	for i := range wire.Entries {
+		out[i].LeafInput = wire.Entries[i].LeafInput
+	}
+	return out, nil
 }
 
 type InclusionProof struct {
@@ -146,18 +167,14 @@ func (c *Client) getJSON(ctx context.Context, path string, v any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode != 200 {
-		n := len(body)
-		if n > 512 {
-			n = 512
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+		if err != nil {
+			return err
 		}
-		return &HTTPError{Status: resp.StatusCode, Body: body[:n]}
+		return &HTTPError{Status: resp.StatusCode, Body: body}
 	}
-	return json.Unmarshal(body, v)
+	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(v)
 }
 
 type HTTPError struct {
