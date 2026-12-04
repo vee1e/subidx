@@ -146,8 +146,32 @@ func namesFromCert(der []byte) ([]string, []int64, error) {
 }
 
 func dedupeLower(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
+	if len(in) == 0 {
+		return nil
+	}
 	out := make([]string, 0, len(in))
+	if len(in) <= 8 {
+		for _, s := range in {
+			s = lowerASCII(s)
+			s = trimTrailingDot(s)
+			s = strings.TrimPrefix(s, "*.")
+			if s == "" || hasControlByte(s) {
+				continue
+			}
+			dup := false
+			for _, prev := range out {
+				if prev == s {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	seen := make(map[string]struct{}, len(in))
 	for _, s := range in {
 		s = lowerASCII(s)
 		s = trimTrailingDot(s)
