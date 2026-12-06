@@ -4,6 +4,7 @@
 package rfc6962
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -20,7 +21,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	kgzip "github.com/klauspost/compress/gzip"
 )
 
 type STH struct {
@@ -43,12 +47,33 @@ type getEntriesWireResp struct {
 
 var sharedTransport = &http.Transport{
 	Proxy:                 http.ProxyFromEnvironment,
+	DisableCompression:    true, // handled explicitly with pooled klauspost/gzip
 	MaxIdleConns:          64,
 	MaxIdleConnsPerHost:   4,
 	IdleConnTimeout:       90 * time.Second,
 	TLSHandshakeTimeout:   10 * time.Second,
 	ExpectContinueTimeout: 1 * time.Second,
 }
+
+var (
+	gzipReaderPool sync.Pool
+	respBufPool    = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 256<<10))
+		},
+	}
+	compBufPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, 128<<10))
+		},
+	}
+	copyBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 64<<10)
+			return &b
+		},
+	}
+)
 
 type Client struct {
 	BaseURL string
@@ -127,9 +152,18 @@ func (c *Client) STH(ctx context.Context) (*STH, error) {
 }
 
 func (c *Client) Entries(ctx context.Context, start, end int64) ([]LeafEntry, error) {
+	path := fmt.Sprintf("/ct/v1/get-entries?start=%d&end=%d", start, end)
+	buf, err := c.getRaw(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer putRespBuf(buf)
+
+	if entries, ok := parseEntriesFast(buf.Bytes()); ok {
+		return entries, nil
+	}
 	var wire getEntriesWireResp
-	url := fmt.Sprintf("/ct/v1/get-entries?start=%d&end=%d", start, end)
-	if err := c.getJSON(ctx, url, &wire); err != nil {
+	if err := json.Unmarshal(buf.Bytes(), &wire); err != nil {
 		return nil, err
 	}
 	out := make([]LeafEntry, len(wire.Entries))
@@ -137,6 +171,165 @@ func (c *Client) Entries(ctx context.Context, start, end int64) ([]LeafEntry, er
 		out[i].LeafInput = wire.Entries[i].LeafInput
 	}
 	return out, nil
+}
+
+func putRespBuf(buf *bytes.Buffer) {
+	if buf != nil && buf.Cap() <= 8<<20 {
+		buf.Reset()
+		respBufPool.Put(buf)
+	}
+}
+
+func putCompBuf(buf *bytes.Buffer) {
+	if buf != nil && buf.Cap() <= 4<<20 {
+		buf.Reset()
+		compBufPool.Put(buf)
+	}
+}
+
+// parseEntriesFast scans the standard RFC 6962 get-entries response using
+// bytes.IndexByte so the ~75-80% unused extra_data bytes are skipped at SIMD
+// speed, and decodes all leaf_input fields into a single contiguous slab.
+// Any unexpected structure, escaping, or invalid base64 falls back to
+// encoding/json.
+func parseEntriesFast(raw []byte) ([]LeafEntry, bool) {
+	i := 0
+	skip := func() {
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\n' || raw[i] == '\r' || raw[i] == '\t') {
+			i++
+		}
+	}
+	take := func(c byte) bool {
+		skip()
+		if i >= len(raw) || raw[i] != c {
+			return false
+		}
+		i++
+		return true
+	}
+	str := func() ([]byte, bool) {
+		skip()
+		if i >= len(raw) || raw[i] != '"' {
+			return nil, false
+		}
+		i++
+		n := bytes.IndexByte(raw[i:], '"')
+		if n < 0 {
+			return nil, false
+		}
+		v := raw[i : i+n]
+		if bytes.IndexByte(v, '\\') >= 0 {
+			return nil, false
+		}
+		// Ensure strict ASCII printable range (no control bytes or non-ASCII),
+		// 8 bytes at a time; anything unusual falls back to encoding/json.
+		j := 0
+		for ; j+8 <= len(v); j += 8 {
+			word := binary.LittleEndian.Uint64(v[j:])
+			if word&0x8080808080808080 != 0 || ((word-0x2020202020202020)&^word&0x8080808080808080) != 0 {
+				return nil, false
+			}
+		}
+		for ; j < len(v); j++ {
+			if v[j] < 0x20 || v[j] >= 0x80 {
+				return nil, false
+			}
+		}
+		i += n + 1
+		return v, true
+	}
+
+	if !take('{') {
+		return nil, false
+	}
+	key, ok := str()
+	if !ok || !bytes.Equal(key, []byte("entries")) || !take(':') || !take('[') {
+		return nil, false
+	}
+
+	var stackVals [512][]byte
+	vals := stackVals[:0]
+	totalB64 := 0
+
+	skip()
+	if i < len(raw) && raw[i] != ']' {
+		for {
+			if !take('{') {
+				return nil, false
+			}
+			var leaf []byte
+			seenLeaf := false
+			for {
+				k, ok := str()
+				if !ok || !take(':') {
+					return nil, false
+				}
+				v, ok := str()
+				if !ok {
+					return nil, false
+				}
+				if bytes.Equal(k, []byte("leaf_input")) {
+					if seenLeaf {
+						return nil, false
+					}
+					leaf = v
+					seenLeaf = true
+				} else if !bytes.Equal(k, []byte("extra_data")) {
+					return nil, false
+				}
+				skip()
+				if i >= len(raw) {
+					return nil, false
+				}
+				if raw[i] == ',' {
+					i++
+					continue
+				}
+				if raw[i] == '}' {
+					i++
+					break
+				}
+				return nil, false
+			}
+			vals = append(vals, leaf)
+			totalB64 += len(leaf)
+			skip()
+			if i >= len(raw) {
+				return nil, false
+			}
+			if raw[i] == ',' {
+				i++
+				continue
+			}
+			if raw[i] == ']' {
+				break
+			}
+			return nil, false
+		}
+	}
+	if !take(']') || !take('}') {
+		return nil, false
+	}
+	skip()
+	if i != len(raw) {
+		return nil, false
+	}
+
+	out := make([]LeafEntry, len(vals))
+	slab := make([]byte, base64.StdEncoding.DecodedLen(totalB64)+len(vals)*3)
+	off := 0
+	for idx, b64 := range vals {
+		if len(b64) == 0 {
+			continue
+		}
+		n, err := base64.StdEncoding.Decode(slab[off:], b64)
+		if err != nil {
+			return nil, false
+		}
+		out[idx].LeafInput = slab[off : off+n]
+		off += n
+	}
+	return out, true
 }
 
 type InclusionProof struct {
@@ -157,24 +350,90 @@ func (c *Client) ProofByHash(ctx context.Context, leafHash []byte, treeSize int6
 	return &out, nil
 }
 
-func (c *Client) getJSON(ctx context.Context, path string, v any) error {
+func (c *Client) getRaw(ctx context.Context, path string) (*bytes.Buffer, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", c.BaseURL+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	req.Header.Set("Accept-Encoding", "gzip")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+
+	const maxBody = 32 << 20
+	scratchPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(scratchPtr)
+
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		// Buffer compressed bytes with large 64 KiB reads so we issue far fewer
+		// socket read syscalls and feed a bytes.Reader (implements io.ByteReader)
+		// to klauspost/gzip, avoiding its slower bufio.Reader path.
+		compBuf := compBufPool.Get().(*bytes.Buffer)
+		compBuf.Reset()
+		defer putCompBuf(compBuf)
+		if _, err := io.CopyBuffer(compBuf, io.LimitReader(resp.Body, maxBody), *scratchPtr); err != nil {
+			return nil, err
+		}
+		br := bytes.NewReader(compBuf.Bytes())
+		var gz *kgzip.Reader
+		if pooled := gzipReaderPool.Get(); pooled != nil {
+			gz = pooled.(*kgzip.Reader)
+			if err := gz.Reset(br); err != nil {
+				gzipReaderPool.Put(gz)
+				return nil, err
+			}
+		} else {
+			gz, err = kgzip.NewReader(br)
+			if err != nil {
+				return nil, err
+			}
+		}
+		defer func() {
+			_ = gz.Close()
+			gzipReaderPool.Put(gz)
+		}()
+		if resp.StatusCode != 200 {
+			body, err := io.ReadAll(io.LimitReader(gz, 512))
+			if err != nil {
+				return nil, err
+			}
+			return nil, &HTTPError{Status: resp.StatusCode, Body: body}
+		}
+		buf := respBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		if _, err := io.CopyBuffer(buf, io.LimitReader(gz, maxBody), *scratchPtr); err != nil {
+			putRespBuf(buf)
+			return nil, err
+		}
+		return buf, nil
+	}
+
 	if resp.StatusCode != 200 {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 512))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		return &HTTPError{Status: resp.StatusCode, Body: body}
+		return nil, &HTTPError{Status: resp.StatusCode, Body: body}
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(v)
+
+	buf := respBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if _, err := io.CopyBuffer(buf, io.LimitReader(resp.Body, maxBody), *scratchPtr); err != nil {
+		putRespBuf(buf)
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, v any) error {
+	buf, err := c.getRaw(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer putRespBuf(buf)
+	return json.Unmarshal(buf.Bytes(), v)
 }
 
 type HTTPError struct {

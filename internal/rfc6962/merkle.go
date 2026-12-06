@@ -17,11 +17,12 @@ func LeafHash(leaf []byte) []byte {
 
 // nodeHash returns SHA-256(0x01 || l || r), the hash of an interior node.
 func nodeHash(l, r []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte{0x01})
-	h.Write(l)
-	h.Write(r)
-	return h.Sum(nil)
+	var buf [1 + sha256.Size*2]byte
+	buf[0] = 0x01
+	copy(buf[1:], l)
+	copy(buf[1+sha256.Size:], r)
+	sum := sha256.Sum256(buf[:])
+	return sum[:]
 }
 
 // VerifyInclusion checks an audit path (the body of get-proof-by-hash)

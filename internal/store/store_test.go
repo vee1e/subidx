@@ -360,3 +360,47 @@ func TestTopOrdersByCount(t *testing.T) {
 		}
 	}
 }
+
+func TestIngestBatchAndSeenTable(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "db")
+	st, err := Open(dir, WithSeenCache(2048), WithFlushInterval(20*time.Millisecond), WithNoSync(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := []Record{
+		{Apex: "example.com", Sub: "a.example.com", FirstSeen: 500, Source: 1},
+		{Apex: "example.com", Sub: "b.example.com", FirstSeen: 500, Source: 1},
+		{Apex: "example.com", Sub: "a.example.com", FirstSeen: 600, Source: 1}, // dup newer -> skip
+		{Apex: "example.com", Sub: "a.example.com", FirstSeen: 100, Source: 1}, // dup earlier -> update
+		{Apex: "example.com", Sub: "a.example.com", FirstSeen: 300, Source: 1}, // dup newer than 100 -> skip
+	}
+	if err := st.IngestBatch(batch, "logA", 77); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	wm, err := st2.Watermark("logA")
+	if err != nil || wm != 77 {
+		t.Fatalf("watermark = %d, %v; want 77", wm, err)
+	}
+	res, err := st2.Scan("example.com", 10)
+	if err != nil || len(res) != 2 {
+		t.Fatalf("scan = %d results, err=%v; want 2", len(res), err)
+	}
+	if res[0].Sub != "a.example.com" || res[0].FirstSeen != 100 {
+		t.Fatalf("res[0] = %+v; want a.example.com @ 100", res[0])
+	}
+	if res[1].Sub != "b.example.com" || res[1].FirstSeen != 500 {
+		t.Fatalf("res[1] = %+v; want b.example.com @ 500", res[1])
+	}
+	if total, _ := st2.Total(); total != 2 {
+		t.Fatalf("total = %d; want 2", total)
+	}
+}

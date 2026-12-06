@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"strings"
@@ -81,12 +82,16 @@ func cmdStats(args []string) error {
 }
 
 type commonConfig struct {
-	storeDir   string
-	interval   time.Duration
-	window     int64
-	headStart  int64
-	blockCache int64
-	batchDelay time.Duration
+	storeDir      string
+	interval      time.Duration
+	window        int64
+	headStart     int64
+	blockCache    int64
+	seenCache     int
+	flushInterval time.Duration
+	syncWrites    bool
+	batchDelay    time.Duration
+	pprofAddr     string
 }
 
 func addCommon(fs *flag.FlagSet) *commonConfig {
@@ -96,7 +101,11 @@ func addCommon(fs *flag.FlagSet) *commonConfig {
 	fs.Int64Var(&c.window, "window", 512, "get-entries window size")
 	fs.Int64Var(&c.headStart, "head-start", 0, "on a fresh store, start each log this many entries back from its head instead of index 0")
 	fs.Int64Var(&c.blockCache, "block-cache", store.DefaultBlockCacheBytes>>20, "pebble block cache in MiB (0 keeps this default)")
+	fs.IntVar(&c.seenCache, "seen-cache", store.DefaultSeenCacheSlots, "zero-GC dedup cache slots (power of two; 24 bytes per slot)")
+	fs.DurationVar(&c.flushInterval, "flush-interval", store.DefaultFlushInterval, "max delay before committing a buffered ingest batch")
+	fs.BoolVar(&c.syncWrites, "sync", true, "fsync every ingest batch commit (false uses Pebble WAL without per-batch fsync; final Close still syncs)")
 	fs.DurationVar(&c.batchDelay, "batch-delay", 0, "pause after each get-entries window; paces a large catch-up so it does not pin the CPU (0 = flat out)")
+	fs.StringVar(&c.pprofAddr, "pprof", "", "optional net/http/pprof listen address (e.g. 127.0.0.1:6060; empty disables)")
 	return c
 }
 
@@ -118,7 +127,21 @@ func cmdServe(args []string) error {
 		return fmt.Errorf("invalid config")
 	}
 
-	st, err := store.Open(c.storeDir, store.WithBlockCache(c.blockCache<<20))
+	if c.pprofAddr != "" {
+		go func() {
+			log.Printf("pprof listening on %s", c.pprofAddr)
+			if err := http.ListenAndServe(c.pprofAddr, nil); err != nil {
+				log.Printf("pprof server: %v", err)
+			}
+		}()
+	}
+	st, err := store.Open(
+		c.storeDir,
+		store.WithBlockCache(c.blockCache<<20),
+		store.WithSeenCache(c.seenCache),
+		store.WithFlushInterval(c.flushInterval),
+		store.WithNoSync(!c.syncWrites),
+	)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
@@ -214,7 +237,21 @@ func cmdTail(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	st, err := store.Open(c.storeDir, store.WithBlockCache(c.blockCache<<20))
+	if c.pprofAddr != "" {
+		go func() {
+			log.Printf("pprof listening on %s", c.pprofAddr)
+			if err := http.ListenAndServe(c.pprofAddr, nil); err != nil {
+				log.Printf("pprof server: %v", err)
+			}
+		}()
+	}
+	st, err := store.Open(
+		c.storeDir,
+		store.WithBlockCache(c.blockCache<<20),
+		store.WithSeenCache(c.seenCache),
+		store.WithFlushInterval(c.flushInterval),
+		store.WithNoSync(!c.syncWrites),
+	)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}

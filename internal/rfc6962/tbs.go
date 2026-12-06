@@ -75,6 +75,7 @@ func namesFromTBS(tbs []byte) ([]string, []int64, error) {
 	}
 	var names []string
 	var scts []int64
+	gotSAN, gotSCT := false, false
 	for rest := extSeq.body; len(rest) > 0; {
 		e, next, ok := readTLV(rest)
 		if !ok {
@@ -88,8 +89,8 @@ func namesFromTBS(tbs []byte) ([]string, []int64, error) {
 		if !ok || oidTLV.tag != 0x06 {
 			continue
 		}
-		isSAN := bytes.Equal(oidTLV.body, oidSubjectAltBytes)
-		isSCT := !isSAN && bytes.Equal(oidTLV.body, oidSCTListBytes)
+		isSAN := !gotSAN && bytes.Equal(oidTLV.body, oidSubjectAltBytes)
+		isSCT := !isSAN && !gotSCT && bytes.Equal(oidTLV.body, oidSCTListBytes)
 		if !isSAN && !isSCT {
 			continue
 		}
@@ -111,8 +112,13 @@ func namesFromTBS(tbs []byte) ([]string, []int64, error) {
 		}
 		if isSAN {
 			names = parseSAN(valTLV.body)
+			gotSAN = true
 		} else {
 			scts = parseSCTList(valTLV.body)
+			gotSCT = true
+		}
+		if gotSAN && gotSCT {
+			break
 		}
 	}
 	return names, scts, nil

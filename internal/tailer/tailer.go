@@ -302,6 +302,7 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 			return total, fmt.Errorf("inclusion spot-check: %w", err)
 		}
 		skipped := int64(0)
+		recs := make([]store.Record, 0, len(batch)*2)
 		for _, e := range batch {
 			leaf, err := rfc6962.DecodeLeafEntry(e)
 			if err != nil {
@@ -327,9 +328,7 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 				if !ok {
 					continue
 				}
-				if err := t.Store.Ingest(store.Record{Apex: a, Sub: c, FirstSeen: fs, Source: sourceCT}); err != nil {
-					return total, err
-				}
+				recs = append(recs, store.Record{Apex: a, Sub: c, FirstSeen: fs, Source: sourceCT})
 			}
 		}
 		if skipped > 0 {
@@ -338,17 +337,20 @@ func (t *Tailer) fetchRange(ctx context.Context, client *rfc6962.Client, logID s
 		n := int64(limit)
 		total += n
 		pos += n
-		// Persist the watermark per window, not once at the end. The
-		// window's records and this watermark land in the same atomic
-		// batch, so nothing can be marked fetched without being stored;
-		// without this, a restart in the middle of a multi-hour catch-up
-		// resumes where the call started and re-downloads every window
-		// fetched since.
-		if err := t.Store.AdvanceWatermark(logID, from+total); err != nil {
+		// Persist the window's records and watermark in one atomic ingest op,
+		// so nothing can be marked fetched without being stored and channel
+		// overhead is paid once per window instead of once per hostname.
+		if err := t.Store.IngestBatch(recs, logID, from+total); err != nil {
 			return total, err
 		}
 		if pos < to && t.BatchDelay > 0 {
-			if !sleepCtx(ctx, t.BatchDelay) {
+			// Spread concurrent log tailers over [BatchDelay, 1.25*BatchDelay]
+			// so they do not wake up in lockstep and throttle the CPU quota.
+			delay := t.BatchDelay
+			if spread := int64(delay / 4); spread > 0 {
+				delay += time.Duration(rand.Int63n(spread + 1))
+			}
+			if !sleepCtx(ctx, delay) {
 				return total, ctx.Err()
 			}
 		}
