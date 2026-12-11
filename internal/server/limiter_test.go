@@ -26,7 +26,7 @@ func TestClientKeyIgnoresBogusXFF(t *testing.T) {
 }
 
 func TestLimiterBucketsBounded(t *testing.T) {
-	l := NewLimiter(1000, timeHour())
+	l := NewLimiter(1000, time.Hour)
 	for i := 0; i < 20000; i++ {
 		l.Allow(string(rune('a'+i%26)) + fmt.Sprintf("%d", i))
 	}

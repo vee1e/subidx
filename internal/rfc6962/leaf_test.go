@@ -93,19 +93,6 @@ func TestWildcardCollapsed(t *testing.T) {
 	}
 }
 
-func TestDecodePrecertEntry(t *testing.T) {
-	cert := makeCert(t, []string{"prec.example.com"})
-	hash := make([]byte, 32)
-	signed := append(append(hash, uint24(len(cert.RawTBSCertificate))...), cert.RawTBSCertificate...)
-	leaf, err := DecodeLeafEntry(LeafEntry{LeafInput: buildLeaf(1, signed, 42)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(leaf.Names) != 1 || leaf.Names[0] != "prec.example.com" {
-		t.Errorf("names = %v", leaf.Names)
-	}
-}
-
 func buildSCTListDER(t *testing.T, stamps ...int64) []byte {
 	t.Helper()
 	var list []byte

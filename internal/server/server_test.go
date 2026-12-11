@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"subidx/internal/store"
 )
@@ -33,7 +34,7 @@ func newTestServer(t *testing.T, rate int64) (*Server, *store.Store) {
 	waitIngest(t, st)
 	s := &Server{Store: st, RateLimit: rate}
 	if rate > 0 {
-		s.Limiter = NewLimiter(rate, timeHour())
+		s.Limiter = NewLimiter(rate, time.Hour)
 	}
 	return s, st
 }
@@ -45,7 +46,7 @@ func waitIngest(t *testing.T, st *store.Store) {
 		if err == nil && n >= 3 {
 			return
 		}
-		sleepTiny()
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("ingest did not settle")
 }
@@ -361,7 +362,6 @@ func TestRateLimit(t *testing.T) {
 	}
 }
 
-var _ = io.Discard
 
 func TestHostAllowList(t *testing.T) {
 	s, _ := newTestServer(t, 0)

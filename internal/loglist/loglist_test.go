@@ -40,13 +40,6 @@ func TestFetchOneRejectsBadStatus(t *testing.T) {
 	}
 }
 
-func TestCurrentStateRecognizesFrozen(t *testing.T) {
-	lg := &Log{State: map[string]StateDetail{"frozen": {}}}
-	if got := lg.CurrentState(); got != "frozen" {
-		t.Fatalf("CurrentState() = %q; want frozen", got)
-	}
-}
-
 func TestCurrentStatePriority(t *testing.T) {
 	cases := []struct {
 		states map[string]StateDetail

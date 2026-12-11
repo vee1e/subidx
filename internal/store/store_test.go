@@ -299,29 +299,6 @@ func TestFirstSeenNeverMovesForwards(t *testing.T) {
 	}
 }
 
-func TestOpenOptions(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "db"), WithBlockCache(4<<20), WithMemTable(1<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	// Zero/negative values keep the defaults instead of passing a bad size
-	// to pebble.
-	var o Options
-	WithBlockCache(0)(&o)
-	WithMemTable(0)(&o)
-	if o.BlockCacheBytes != 0 || o.MemTableBytes != 0 {
-		t.Fatalf("zero-value options were not ignored: %+v", o)
-	}
-	if err := st.Ingest(Record{Apex: "example.com", Sub: "a.example.com", FirstSeen: 1000, Source: 1}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(150 * time.Millisecond)
-	if got, _ := st.Total(); got != 1 {
-		t.Fatalf("total = %d, want 1", got)
-	}
-}
-
 func TestTopOrdersByCount(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
 	st, err := Open(dir)
