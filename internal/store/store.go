@@ -322,10 +322,13 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		levels[i].FilterType = pebble.TableFilter
 	}
 	pOpts := &pebble.Options{
-		CacheSize:    o.BlockCacheBytes,
-		MemTableSize: o.MemTableBytes,
-		MaxOpenFiles: safeMaxOpenFiles(2000),
-		Levels:       levels,
+		CacheSize:                 o.BlockCacheBytes,
+		MemTableSize:              o.MemTableBytes,
+		MaxOpenFiles:              safeMaxOpenFiles(2000),
+		Levels:                    levels,
+		DisableWAL:                o.NoSync,
+		L0CompactionThreshold:     8,
+		L0CompactionFileThreshold: 1000,
 	}
 	// Disable read-triggered compaction sampling on every point lookup.
 	pOpts.Experimental.ReadSamplingMultiplier = -1
@@ -479,7 +482,7 @@ func (s *Store) ingestLoop() {
 	handle := func(op ingestOp) {
 		if op.recount != nil {
 			s.closeLookupIter()
-			total, err := s.recountInLoop(func() error { return flushWith(pebble.Sync) }, batch)
+			total, err := s.recountInLoop(func() error { return flushWith(s.commitOpts) }, batch)
 			op.recount <- recountResult{total: total, err: err}
 			return
 		}
@@ -539,8 +542,11 @@ func (s *Store) ingestLoop() {
 				case op := <-s.ch:
 					handle(op)
 				default:
-					if err := flushWith(pebble.Sync); err != nil {
+					if err := flushWith(s.commitOpts); err != nil {
 						log.Printf("store final flush: %v", err)
+					}
+					if s.commitOpts == pebble.NoSync {
+						_ = s.db.Flush()
 					}
 					return
 				}
@@ -899,7 +905,7 @@ func (s *Store) SetWatermarkSync(logID string, n int64) error {
 	}
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(n))
-	return s.db.Set(metaKey("wm/"+logID), buf[:], pebble.Sync)
+	return s.db.Set(metaKey("wm/"+logID), buf[:], s.commitOpts)
 }
 
 func (s *Store) Close() error {
@@ -992,7 +998,7 @@ func (s *Store) recountInLoop(flush func() error, batch *pebble.Batch) (uint64, 
 			return 0, err
 		}
 		if rcBatch.Count() >= 4096 {
-			if err := rcBatch.Commit(pebble.Sync); err != nil {
+			if err := rcBatch.Commit(s.commitOpts); err != nil {
 				return 0, err
 			}
 			rcBatch.Reset()
@@ -1003,7 +1009,7 @@ func (s *Store) recountInLoop(flush func() error, batch *pebble.Batch) (uint64, 
 	if err := rcBatch.Set(totalKey(), totBuf[:], nil); err != nil {
 		return 0, err
 	}
-	if err := rcBatch.Commit(pebble.Sync); err != nil {
+	if err := rcBatch.Commit(s.commitOpts); err != nil {
 		return 0, err
 	}
 	s.totalBase = total
