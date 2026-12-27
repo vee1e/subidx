@@ -223,7 +223,7 @@ type Store struct {
 // while leaving room under a 1 GB container limit (see -block-cache).
 const (
 	DefaultBlockCacheBytes int64         = 128 << 20
-	DefaultMemTableBytes   uint64        = 32 << 20
+	DefaultMemTableBytes   uint64        = 64 << 20
 	DefaultSeenCacheSlots  int           = 1 << 16
 	DefaultFlushInterval   time.Duration = 40 * time.Millisecond
 )
@@ -326,9 +326,10 @@ func Open(dir string, opts ...Option) (*Store, error) {
 		MemTableSize:              o.MemTableBytes,
 		MaxOpenFiles:              safeMaxOpenFiles(2000),
 		Levels:                    levels,
-		DisableWAL:                o.NoSync,
-		L0CompactionThreshold:     8,
-		L0CompactionFileThreshold: 1000,
+		DisableWAL:                  o.NoSync,
+		MemTableStopWritesThreshold: 4,
+		L0CompactionThreshold:       12,
+		L0CompactionFileThreshold:   1000,
 	}
 	// Disable read-triggered compaction sampling on every point lookup.
 	pOpts.Experimental.ReadSamplingMultiplier = -1
